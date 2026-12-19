@@ -16,6 +16,9 @@ LATEST = f'https://github.com/{REPO}/releases/latest/download/catalog.json'
 ORIGIN = 'https://lynk900-dashboard.servequake.com'
 CATALOG = '/lynk900/license/pay/apps/catalog.json'
 UPDATES = '/lynk900/updates/'
+WIDGET = 'ru.nikro.widgetsL900'
+WIDGET_BASE = ORIGIN + '/lynk900/license/pay/apps/files/app1823266350bf/current/'
+WIDGET_CERT = '9ebf0efafd80ca372cb22447d52fbc48556b5c42b4b1096e931b3bbda24fdaaa'
 MAX_CATALOG = 1024 * 1024
 KEY = Path(__file__).with_name('update-public-key.pem')
 
@@ -53,6 +56,43 @@ def read_catalog():
     return data
 
 
+def widget_apk(catalog, now, allow_expired):
+    # Mirror only the public, owner-signed widget entry accepted by Installer.
+    rows = [r for r in catalog['apps'] if r.get('package') == WIDGET
+            and r.get('visible') is True and r.get('available') is True]
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ValueError('Ambiguous public widget release')
+    row = rows[0]
+    release = verify(row['release'])
+    version, code, size = row['version_name'], row['version_code'], row['size']
+    if (release['purpose'] != 'lynk900-app-update' or release['package'] != WIDGET
+            or row['handler'] != 'apk' or row['base'] != WIDGET_BASE
+            or release['certificate_sha256'] != WIDGET_CERT or WIDGET_CERT not in row['certificates']
+            or not 0 < release['issued_at'] <= now + 300000
+            or release['expires_at'] <= release['issued_at']
+            or (not allow_expired and release['expires_at'] <= now)
+            or release['version_name'] != version or release['version_code'] != code
+            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._+#-]{0,79}', version)
+            or type(code) is not int or not 0 < code < 2147483647
+            or type(size) is not int or not 0 < size <= 300 * 1024 * 1024
+            or len(row['files']) != 1 or len(release['files']) != 1):
+        raise ValueError('Invalid widget publication')
+    digest = release['files'][0]['sha256']
+    if not re.fullmatch(r'[a-f0-9]{64}', digest):
+        raise ValueError('Invalid widget digest')
+    name = f'app-{code}-{digest[:16]}.apk'
+    url = WIDGET_BASE + name
+    expected = {'name': name, 'url': url, 'size': size, 'sha256': digest}
+    for item in (row['files'][0], release['files'][0]):
+        if any(item.get(k) != v for k, v in expected.items()):
+            raise ValueError('Widget APK does not match signed catalog')
+    entry = {'size': size, 'sha256': digest, 'version': version, 'code': code,
+             'package': WIDGET, 'url': url}
+    return name, entry, release['expires_at']
+
+
 def validated_index(data, allow_expired=False):
     last_now = int(time.time() * 1000)
     catalog = verify(json.loads(data))
@@ -88,8 +128,14 @@ def validated_index(data, allow_expired=False):
                 or any(row['files'][0].get(key) != value for key, value in expected.items())):
             raise ValueError(f'Catalog release does not match its publicly declared APK for {package}')
         files[name] = {'size': size, 'sha256': digest, 'version': version, 'code': code, 'package': package}
+    expiry = min(catalog['expires_at'], dashboard_release['expires_at'])
+    widget = widget_apk(catalog, last_now, allow_expired)
+    if widget is not None:
+        name, entry, widget_expiry = widget
+        files[name] = entry
+        expiry = min(expiry, widget_expiry)
     return {'revision': catalog['revision'], 'issued_at': catalog['issued_at'],
-            'expires_at': min(catalog['expires_at'], dashboard_release['expires_at']), 'files': files}
+            'expires_at': expiry, 'files': files}
 
 
 def gh(*args, allow_missing=False):
@@ -138,7 +184,12 @@ def ensure_release(tag, file, size, sha256, title, latest, existing):
            'Verified public LYNK900 update mirror.', '--draft', '--latest=false')
     if not has_asset(existing, file.name, size, sha256):
         gh('release', 'upload', tag, str(file), '--repo', REPO, '--clobber')
-    if not has_asset(get_release(tag), file.name, size, sha256):
+    # Release metadata can lag a completed upload by a few seconds.
+    for delay in (0, 2, 5, 10):
+        time.sleep(delay)
+        if has_asset(get_release(tag), file.name, size, sha256):
+            break
+    else:
         raise ValueError(f'GitHub upload verification failed: {file.name}')
     gh('release', 'edit', tag, '--repo', REPO, '--draft=false', '--latest=' + str(latest).lower())
     print(f'PUBLISHED {tag} {file.name}', flush=True)
@@ -148,7 +199,7 @@ def download_apk(file, entry):
     subprocess.run(['curl', '--disable', '--noproxy', '*', '--proto', '=https', '--fail', '--silent',
                     '--show-error', '--connect-timeout', '12', '--max-time', '650', '--retry', '2',
                     '--retry-max-time', '900', '--max-filesize', str(entry['size']), '--output', str(file),
-                    ORIGIN + UPDATES + file.name], check=True)
+                    entry.get('url', ORIGIN + UPDATES + file.name)], check=True)
     with file.open('rb') as stream:
         if file.stat().st_size != entry['size'] or hashlib.file_digest(stream, 'sha256').hexdigest() != entry['sha256']:
             raise ValueError(f'Origin APK does not match the signed catalog: {file.name}')
@@ -158,6 +209,7 @@ def synchronize():
     data = read_catalog()
     index = validated_index(data)
     previous = latest_catalog()
+    current = False
     if previous is not None:
         if index['revision'] < previous['revision'] or index['issued_at'] < previous['issued_at']:
             raise ValueError('Origin returned an older catalog')
@@ -166,8 +218,8 @@ def synchronize():
             raise ValueError('Origin returned a lower version code')
         if (index['revision'] == previous['revision'] and index['files'] == previous['files']
                 and previous['expires_at'] > time.time() * 1000 + 8 * 3600 * 1000):
-            print('CURRENT catalog and APKs match', flush=True)
-            return
+            # A matching catalog alone does not prove that the assets exist.
+            current = True
 
     with tempfile.TemporaryDirectory(prefix='lynk900-mirror-') as tmp:
         directory = Path(tmp)
@@ -180,8 +232,13 @@ def synchronize():
             file = directory / name
             if not has_asset(existing, name, size, digest):
                 download_apk(file, entry)
-            title = ('LYNK900 Installer ' if 'installer-' in name else 'LYNK900 Dashboard ') + entry['version']
+            product = {WIDGET: 'Widgets', 'com.nikro.lynk900installer': 'Installer',
+                       'com.nikro.lynk900': 'Dashboard'}[entry['package']]
+            title = f"LYNK900 {product} {entry['version']}"
             ensure_release(tag, file, size, digest, title, False, existing)
+        if current:
+            print('CURRENT catalog and APKs verified', flush=True)
+            return
         if index['expires_at'] <= time.time() * 1000:
             raise ValueError('Catalog expired while uploading its APKs')
         manifest = directory / 'catalog.json'
