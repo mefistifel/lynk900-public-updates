@@ -20,6 +20,7 @@ UPDATES = '/lynk900/updates/'
 WIDGET = 'ru.nikro.widgetsL900'
 WIDGET_BASE = ORIGIN + '/lynk900/license/pay/apps/files/app1823266350bf/current/'
 WIDGET_CERT = '9ebf0efafd80ca372cb22447d52fbc48556b5c42b4b1096e931b3bbda24fdaaa'
+WIDGET_CERTS = frozenset((WIDGET_CERT, '3cc78a63fbe047f0b4eca93547f5a6371d0c35f0239e1b1ecc1ef4ec5d564f59'))
 MAX_CATALOG = 1024 * 1024
 KEY = Path(__file__).with_name('update-public-key.pem')
 
@@ -70,7 +71,8 @@ def widget_apk(catalog, now, allow_expired):
     version, code, size = row['version_name'], row['version_code'], row['size']
     if (release['purpose'] != 'lynk900-app-update' or release['package'] != WIDGET
             or row['handler'] != 'apk' or row['base'] != WIDGET_BASE
-            or release['certificate_sha256'] != WIDGET_CERT or WIDGET_CERT not in row['certificates']
+            or release['certificate_sha256'] not in WIDGET_CERTS
+            or release['certificate_sha256'] not in row['certificates']
             or not 0 < release['issued_at'] <= now + 300000
             or release['expires_at'] <= release['issued_at']
             or (not allow_expired and release['expires_at'] <= now)
@@ -210,20 +212,20 @@ def origin_snapshot(previous):
     # The publisher can dispatch before the VPS has verified and activated the APKs.
     # Only wait on an unchanged dispatch. Scheduled repairs start immediately.
     wait = previous is not None and os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
-    for attempt in range(13 if wait else 1):
+    for attempt in range(41 if wait else 1):
         data = read_catalog()
         index = validated_index(data)
         if (not wait or index['files'] != previous['files']
-                or index['revision'] != previous['revision'] or attempt == 12):
+                or attempt == 40):
             return data, index
         if attempt == 0:
             print('Waiting for signed VPS release after dispatch', flush=True)
         time.sleep(15)
 
 
-def synchronize():
+def synchronize_once(wait=True):
     previous = latest_catalog()
-    data, index = origin_snapshot(previous)
+    data, index = origin_snapshot(previous if wait else None)
     current = False
     if previous is not None:
         if index['revision'] < previous['revision'] or index['issued_at'] < previous['issued_at']:
@@ -253,7 +255,7 @@ def synchronize():
             ensure_release(tag, file, size, digest, title, False, existing)
         if current:
             print('CURRENT catalog and APKs verified', flush=True)
-            return
+            return index
         if index['expires_at'] <= time.time() * 1000:
             raise ValueError('Catalog expired while uploading its APKs')
         manifest = directory / 'catalog.json'
@@ -261,6 +263,33 @@ def synchronize():
         digest = hashlib.sha256(data).hexdigest()
         tag = 'catalog-' + digest
         ensure_release(tag, manifest, len(data), digest, 'LYNK900 signed catalog', True, get_release(tag))
+
+        return index
+
+
+def synchronize():
+    # The origin only exposes a release after activation. Coalesce changes while copying.
+    for cycle in range(3):
+        synced = synchronize_once(wait=cycle == 0)
+        active = validated_index(read_catalog())
+        if active['files'] != synced['files'] or active['revision'] != synced['revision']:
+            print('VPS switched during synchronization, checking the new publication', flush=True)
+            continue
+        for delay in (0, 5, 15, 30, 60):
+            time.sleep(delay)
+            mirrored = latest_catalog()
+            if (mirrored and mirrored['files'] == active['files']
+                    and mirrored['revision'] == active['revision']
+                    and mirrored['expires_at'] > time.time() * 1000):
+                for name, entry in mirrored['files'].items():
+                    release = get_release('apk-' + entry['sha256'])
+                    if (not release or release['draft']
+                            or not has_asset(release, name, entry['size'], entry['sha256'])):
+                        raise ValueError('Missing verified release asset: ' + name)
+                print('CONFIRMED', sorted(mirrored['files']), flush=True)
+                return
+        raise RuntimeError('Latest GitHub catalog is not confirmed')
+    raise RuntimeError('Origin changed repeatedly during publication')
 
 
 if __name__ == '__main__':
