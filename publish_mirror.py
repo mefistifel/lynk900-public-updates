@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -198,11 +199,96 @@ def ensure_release(tag, file, size, sha256, title, latest, existing):
     print(f'PUBLISHED {tag} {file.name}', flush=True)
 
 
+MIRROR_CA = """-----BEGIN CERTIFICATE-----
+MIIEOjCCAqKgAwIBAgIUcCgGzXzqS91J45+lleV4uBA2tH4wDQYJKoZIhvcNAQEL
+BQAwIzEhMB8GA1UEAwwYTFlOSzkwMCBVcGRhdGUgTWlycm9yIENBMB4XDTI2MTEy
+ODIyNTcxMloXDTM2MTEyNTIyNTcxMlowIzEhMB8GA1UEAwwYTFlOSzkwMCBVcGRh
+dGUgTWlycm9yIENBMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAxs2y
+G2VlVZC3D3Hxa87p88RU8AfceSnlEgunOe6E6MVTIyJWDNt9PGKCt82EVNQaL/6f
+WZ155qKjKlCUC37dn0XEYoVRp/iKvfamtnpKgTzCWuAu25HC5qBF1YNv9YfqqryJ
+Jrx5WdENwhhKsKmq//o+Bi2Yco2MCP+KHiUyg68EE1yAXgxHo5MIIAhP1m7tr0EF
+d3GR/tLnCOf4D3GPIDuAqvD50b7VUWZMUKzyh1WO7zAHymV9+pC7HS/wr4f1v3CD
+yDe2QhR9N6AWlpFSlDk3ZAUdPbSyDZt334iDQf3E3qrdzMXQmvk7eRbeMP7wNcZF
+BVVeLI3s/RadWNcw1oDDl/FwCDJ8rMU692paTKXAEVrQHpA0de6D5nBjTri7f2qw
+jhK/FH8hcUIQ/D2HgPITLoq2YSxhkCja6KZcyTkUWRlSM2o0l81X1Kq34MHugDCA
+K/pUpOKiEChiwVYGXN2wQ1Sjmqta2cBs/BTBP/O1DVufV/kjh8HhYQ7g5VX/AgMB
+AAGjZjBkMB8GA1UdIwQYMBaAFIhNAKK4ep2llO1h2wQvpI+fYpWgMBIGA1UdEwEB
+/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBSITQCiuHqdpZTt
+YdsEL6SPn2KVoDANBgkqhkiG9w0BAQsFAAOCAYEADQgEd+1BG0q2tiQJ3tuKSnHS
+8hDg9GNronxHt7ePzzOPXI/fDQEN/cIXqW7FHMSHf8C7j7S9jbd+XB0ij6sunhWb
+5rJlBXzsmQiSZS9qi9wY+pvKfYVtQsRvUTBxNNXtrtadhemmGNmaM4VkECGahbyv
+wvIOvNGwW/4dI7JdfgV6ZsEvymbNydlyFyFvqgNILM2QTWNM1asEC1SIy86ibVlo
+D5m1+suOnOCCPMQE8X+aVSylpEQICkxjkos608d6sKob9xlZ5Gi5ZEqyWEXeo+wR
+sd2OwSNoMJvJYwD/Qe6HUFIupCRW9dxDI36kDJO3sVIYoS8autAO4UaYRtr9/0G6
+E4K+oOvfXnI0fs+2BUFoJwV510uJfOYTzuCUDEmlU8x4+U7xo9e8UQ0YtVFv7f39
+Mm+U95lD6pPlg2zmARxSXr9RajU0sn98oAGWQbtwFOArX9XyMtMMR8bubaXTBekK
+tWSmuCIWGfmA2avFcBNUZggl8tM9Dg0MnMO/bDwD
+-----END CERTIFICATE-----
+"""
+
+
 def download_apk(file, entry):
-    subprocess.run(['curl', '--disable', '--noproxy', '*', '--proto', '=https', '--fail', '--silent',
-                    '--show-error', '--connect-timeout', '12', '--max-time', '650', '--retry', '2',
-                    '--retry-max-time', '900', '--max-filesize', str(entry['size']), '--output', str(file),
-                    entry.get('url', ORIGIN + UPDATES + file.name)], check=True)
+    # No redirect or credential forwarding. Only the two client routes and signed paths.
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.parse import urlsplit
+    from urllib.request import HTTPSHandler
+    import ssl
+
+    primary = entry.get('url', ORIGIN + UPDATES + file.name)
+    if not primary.startswith(ORIGIN + '/') or urlsplit(primary).query:
+        raise ValueError('Invalid origin')
+    mirror = 'https://185.227.144.107:18498' + urlsplit(primary).path
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cadata=MIRROR_CA)
+    size = entry['size']
+    chunk = 2 * 1024 * 1024
+    deadline = time.monotonic() + 780
+
+    # Resolve a short-lived URL once. Do not log the URL or follow redirects.
+    disk = None
+    try:
+        broker = build_opener(ProxyHandler({}), NoRedirect())
+        with broker.open(ORIGIN + '/lynk900/license/pay/apps/yandex-download?sha256=' + entry['sha256'], timeout=8) as r:
+            link = json.loads(r.read(8192))
+        parsed = urlsplit(link['url'])
+        if link['ok'] and parsed.scheme == 'https' and parsed.netloc in (
+                'mds.storage.yandex.net', 'downloader.disk.yandex.ru', 'downloader.dst.yandex.ru'):
+            disk = link['url']
+    except (OSError, KeyError, TypeError, ValueError, http.client.HTTPException):
+        pass
+    routes = (primary, mirror, disk) if disk else (primary, mirror)
+
+    def part(lo):
+        hi = min(size - 1, lo + chunk - 1)
+        for attempt in range(6):
+            if time.monotonic() >= deadline:
+                break
+            route = (attempt + lo // chunk) % len(routes)
+            url = routes[route]
+            client = build_opener(ProxyHandler({}), NoRedirect(),
+                                  HTTPSHandler(context=context) if route == 1 else HTTPSHandler())
+            request = Request(url, headers={'Range': f'bytes={lo}-{hi}', 'Accept-Encoding': 'identity'})
+            try:
+                with client.open(request, timeout=16) as response:
+                    if (response.status != 206 or response.headers.get('Content-Range') != f'bytes {lo}-{hi}/{size}'
+                            or response.headers.get('Content-Length') != str(hi - lo + 1)):
+                        raise ValueError('Invalid byte range')
+                    data = bytearray()
+                    end = min(deadline, time.monotonic() + 50)
+                    while len(data) < hi - lo + 1:
+                        block = response.read1(min(65536, hi - lo + 1 - len(data)))
+                        if not block or time.monotonic() >= end:
+                            raise TimeoutError('Incomplete range')
+                        data.extend(block)
+                    return data
+            except (OSError, ValueError, HTTPError, http.client.HTTPException) as e:
+                print('RANGE_RETRY', file.name, lo, attempt + 1, type(e).__name__, flush=True)
+                time.sleep(min(4, attempt + 1))
+        raise RuntimeError(f'Could not copy {file.name} at offset {lo}')
+
+    with file.open('wb') as out, ThreadPoolExecutor(max_workers=4) as pool:
+        for data in pool.map(part, range(0, size, chunk)):
+            out.write(data)
     with file.open('rb') as stream:
         if file.stat().st_size != entry['size'] or hashlib.file_digest(stream, 'sha256').hexdigest() != entry['sha256']:
             raise ValueError(f'Origin APK does not match the signed catalog: {file.name}')
