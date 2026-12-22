@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -205,10 +206,24 @@ def download_apk(file, entry):
             raise ValueError(f'Origin APK does not match the signed catalog: {file.name}')
 
 
+def origin_snapshot(previous):
+    # The publisher can dispatch before the VPS has verified and activated the APKs.
+    # Only wait on an unchanged dispatch. Scheduled repairs start immediately.
+    wait = previous is not None and os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+    for attempt in range(13 if wait else 1):
+        data = read_catalog()
+        index = validated_index(data)
+        if (not wait or index['files'] != previous['files']
+                or index['revision'] != previous['revision'] or attempt == 12):
+            return data, index
+        if attempt == 0:
+            print('Waiting for signed VPS release after dispatch', flush=True)
+        time.sleep(15)
+
+
 def synchronize():
-    data = read_catalog()
-    index = validated_index(data)
     previous = latest_catalog()
+    data, index = origin_snapshot(previous)
     current = False
     if previous is not None:
         if index['revision'] < previous['revision'] or index['issued_at'] < previous['issued_at']:
