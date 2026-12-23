@@ -138,7 +138,7 @@ def validated_index(data, allow_expired=False):
         name, entry, widget_expiry = widget
         files[name] = entry
         expiry = min(expiry, widget_expiry)
-    return {'revision': catalog['revision'], 'issued_at': catalog['issued_at'],
+    return {'revision': catalog['revision'], 'snapshot': catalog['snapshot_id'], 'issued_at': catalog['issued_at'],
             'expires_at': expiry, 'files': files}
 
 
@@ -294,6 +294,12 @@ def download_apk(file, entry):
             raise ValueError(f'Origin APK does not match the signed catalog: {file.name}')
 
 
+def synchronized_catalog(index, previous):
+    return (index['revision'] == previous['revision'] and index['files'] == previous['files']
+            and index['snapshot'] == previous['snapshot']
+            and index['issued_at'] - previous['issued_at'] < 2 * 3600 * 1000)
+
+
 def origin_snapshot(previous):
     # The publisher can dispatch before the VPS has verified and activated the APKs.
     # Only wait on an unchanged dispatch. Scheduled repairs start immediately.
@@ -301,7 +307,7 @@ def origin_snapshot(previous):
     for attempt in range(41 if wait else 1):
         data = read_catalog()
         index = validated_index(data)
-        if (not wait or index['files'] != previous['files']
+        if (not wait or not synchronized_catalog(index, previous)
                 or attempt == 40):
             return data, index
         if attempt == 0:
@@ -319,7 +325,7 @@ def synchronize_once(wait=True):
         codes = {entry['package']: entry['code'] for entry in previous['files'].values()}
         if any(entry['code'] < codes.get(entry['package'], 0) for entry in index['files'].values()):
             raise ValueError('Origin returned a lower version code')
-        if (index['revision'] == previous['revision'] and index['files'] == previous['files']
+        if (synchronized_catalog(index, previous)
                 and previous['expires_at'] > time.time() * 1000 + 8 * 3600 * 1000):
             # A matching catalog alone does not prove that the assets exist.
             current = True
@@ -358,14 +364,13 @@ def synchronize():
     for cycle in range(3):
         synced = synchronize_once(wait=cycle == 0)
         active = validated_index(read_catalog())
-        if active['files'] != synced['files'] or active['revision'] != synced['revision']:
+        if not synchronized_catalog(active, synced):
             print('VPS switched during synchronization, checking the new publication', flush=True)
             continue
         for delay in (0, 5, 15, 30, 60):
             time.sleep(delay)
             mirrored = latest_catalog()
-            if (mirrored and mirrored['files'] == active['files']
-                    and mirrored['revision'] == active['revision']
+            if (mirrored and synchronized_catalog(active, mirrored)
                     and mirrored['expires_at'] > time.time() * 1000):
                 for name, entry in mirrored['files'].items():
                     release = get_release('apk-' + entry['sha256'])
